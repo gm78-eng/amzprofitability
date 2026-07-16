@@ -1,0 +1,1168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>LedgerPilot — Amazon Profit Dashboard</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  button, input, select { font-family: inherit; }
+  input, select { outline: none; }
+  .container { max-width: 72rem; margin: 0 auto; padding-left: 16px; padding-right: 16px; }
+  .flex { display: flex; }
+  .col { flex-direction: column; }
+  .wrap { flex-wrap: wrap; }
+  .ic { align-items: center; }
+  .is { align-items: flex-start; }
+  .jb { justify-content: space-between; }
+  .g1 { gap: 4px; } .g2 { gap: 8px; } .g3 { gap: 12px; } .g5 { gap: 20px; } .g6 { gap: 24px; }
+  .py3 { padding-top: 12px; padding-bottom: 12px; }
+  .py5 { padding-top: 20px; padding-bottom: 20px; }
+  .mb3 { margin-bottom: 12px; }
+  .scrollx { overflow-x: auto; }
+  .tiles { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+  .grid2 { display: grid; grid-template-columns: 1fr; gap: 8px; }
+  .grid2lg { display: grid; grid-template-columns: 1fr; gap: 20px; }
+  .grid4 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+  @media (min-width: 768px) {
+    .tiles { grid-template-columns: repeat(5, 1fr); }
+    .grid2 { grid-template-columns: 1fr 1fr; }
+    .grid2lg { grid-template-columns: 1fr 1fr; }
+    .grid4 { grid-template-columns: repeat(4, 1fr); }
+  }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useMemo, useRef } = React;
+
+/* ============================================================
+   LedgerPilot — Amazon profit analytics, no-API edition.
+   Manually download reports from Seller Central, upload them
+   here, add COGS + off-Amazon expenses. All processing happens
+   in your browser — no data leaves this page.
+   ============================================================ */
+
+/* ---------------- utilities ---------------- */
+const dstr = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const fmt = (n) => (n < 0 ? "−$" : "$") + Math.abs(n).toLocaleString("en-US", { maximumFractionDigits: 0 });
+const fmt2 = (n) => (n < 0 ? "−$" : "$") + Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const pct = (n) => (n * 100).toFixed(1) + "%";
+const niceDate = (iso) => (iso ? new Date(iso + "T00:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric" }) : "—");
+
+function num(v) {
+  if (v == null) return 0;
+  const s = String(v).replace(/[",$\s]/g, "");
+  if (!s) return 0;
+  const neg = /^\(.*\)$/.test(s);
+  const n = parseFloat(s.replace(/[()]/g, ""));
+  return isNaN(n) ? 0 : neg ? -n : n;
+}
+
+/* Parse Amazon's various date formats into YYYY-MM-DD */
+function toIso(raw) {
+  if (!raw) return null;
+  let s = String(raw).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  s = s.replace(/\s+[A-Z]{2,5}$/, ""); // strip timezone token (PST, UTC…)
+  const d = new Date(s);
+  if (!isNaN(d.getTime())) return dstr(d);
+  const m = s.match(/^(\d{1,2})[./](\d{1,2})[./](\d{4})/); // dd.mm.yyyy (EU marketplaces)
+  if (m) return `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+  return null;
+}
+
+/* ============================================================
+   REPORT DETECTION + PARSING — type is auto-detected from the
+   header row, so the user never has to pick.
+   ============================================================ */
+function findHeaderLine(lines, keywords) {
+  for (let i = 0; i < Math.min(lines.length, 15); i++) {
+    const low = lines[i].toLowerCase();
+    if (keywords.every((k) => low.includes(k))) return i;
+  }
+  return -1;
+}
+
+function parseTable(text, headerIdx) {
+  const body = text.split(/\r?\n/).slice(headerIdx).join("\n");
+  const res = Papa.parse(body, { header: true, skipEmptyLines: true, transformHeader: (h) => h.toLowerCase().trim().replace(/^\ufeff/, "") });
+  return res.data;
+}
+
+function detectAndParse(text) {
+  const lines = text.split(/\r?\n/);
+  let i;
+
+  if ((i = findHeaderLine(lines, ["date/time", "product sales"])) >= 0)
+    return { type: "transactions", rows: parseTable(text, i) };
+
+  if ((i = findHeaderLine(lines, ["return-date", "reason"])) >= 0)
+    return { type: "returns", rows: parseTable(text, i) };
+
+  if ((i = findHeaderLine(lines, ["sku", "asin"])) >= 0) {
+    const low = lines[i].toLowerCase();
+    if (low.includes("afn-fulfillable-quantity") || low.includes("quantity available") || low.includes("fnsku"))
+      return { type: "inventory", rows: parseTable(text, i) };
+  }
+
+  if ((i = findHeaderLine(lines, ["spend"])) >= 0 && lines[i].toLowerCase().includes("campaign"))
+    return { type: "ads", rows: parseTable(text, i) };
+
+  if ((i = findHeaderLine(lines, ["sessions"])) >= 0 && lines[i].toLowerCase().includes("units ordered"))
+    return { type: "business", rows: parseTable(text, i) };
+
+  return { type: "unknown", rows: [] };
+}
+
+/* Normalizers: raw parsed rows → clean records */
+function normalizeTransactions(rows) {
+  const out = [];
+  for (const r of rows) {
+    const date = toIso(r["date/time"]);
+    if (!date) continue;
+    const type = (r["type"] || "").toLowerCase();
+    if (type.includes("transfer")) continue; // payouts, not P&L
+    out.push({
+      key: [r["date/time"], r["type"], r["order id"] || "", r["sku"] || "", r["total"]].join("|"),
+      date, type,
+      sku: (r["sku"] || "").trim() || "__acct__",
+      desc: (r["description"] || "").trim(),
+      qty: Math.abs(num(r["quantity"])),
+      productSales: num(r["product sales"]),
+      shipping: num(r["shipping credits"]) + num(r["gift wrap credits"]),
+      promo: num(r["promotional rebates"]),
+      sellingFees: num(r["selling fees"]),
+      fbaFees: num(r["fba fees"]),
+      otherFees: num(r["other transaction fees"]) + num(r["other"]),
+      total: num(r["total"]),
+    });
+  }
+  return out;
+}
+
+function normalizeReturns(rows) {
+  return rows.map((r) => ({
+    key: [r["return-date"], r["order-id"] || r["order id"] || "", r["sku"], r["quantity"]].join("|"),
+    date: toIso(r["return-date"]),
+    sku: (r["sku"] || "").trim(),
+    qty: Math.abs(num(r["quantity"])) || 1,
+    reason: r["reason"] || "Unspecified",
+  })).filter((r) => r.date && r.sku);
+}
+
+function normalizeInventory(rows) {
+  const map = {};
+  for (const r of rows) {
+    const sku = (r["sku"] || r["seller-sku"] || "").trim();
+    if (!sku) continue;
+    const q = r["afn-fulfillable-quantity"] != null ? r["afn-fulfillable-quantity"] : (r["quantity available"] != null ? r["quantity available"] : r["quantity"]);
+    map[sku] = num(q);
+  }
+  return map;
+}
+
+function normalizeAds(rows) {
+  const out = [];
+  for (const r of rows) {
+    const date = toIso(r["date"] || r["start date"]);
+    if (!date) continue;
+    const salesKey = Object.keys(r).find((k) => k.includes("sales"));
+    out.push({
+      key: [date, r["campaign name"] || "", r["advertised sku"] || "", r["spend"] || r["cost"]].join("|"),
+      date,
+      sku: (r["advertised sku"] || "").trim() || "__acct__",
+      spend: num(r["spend"] != null ? r["spend"] : r["cost"]),
+      sales: salesKey ? num(r[salesKey]) : 0,
+    });
+  }
+  return out;
+}
+
+function normalizeBusiness(rows) {
+  const out = [];
+  for (const r of rows) {
+    const date = toIso(r["date"]);
+    if (!date) continue;
+    out.push({ date, sessions: num(r["sessions"]), unitsOrdered: num(r["units ordered"]) });
+  }
+  return out;
+}
+
+/* ============================================================
+   UPLOAD DATA PROVIDER — builds the exact same dataset shape
+   the mock provider makes, so the UI is source-agnostic.
+   ============================================================ */
+function buildFromUploads({ txns, returns, invMap, ads, cogsMap }) {
+  const byDate = new Map();
+  const skuInfo = new Map();
+  const reimbursements = [];
+
+  const agg = (date, sku) => {
+    if (!byDate.has(date)) byDate.set(date, new Map());
+    const m = byDate.get(date);
+    if (!m.has(sku)) m.set(sku, { sku, units: 0, orders: 0, revenue: 0, referral: 0, fba: 0, other: 0, refundUnits: 0, refundAmt: 0, ppc: 0, cogs: 0 });
+    return m.get(sku);
+  };
+  const cogsAt = (sku, date) => {
+    const periods = cogsMap[sku];
+    if (!periods || !periods.length) return 0;
+    let c = periods[0].cost;
+    for (const p of periods) if (p.from <= date) c = p.cost;
+    return c;
+  };
+
+  for (const t of txns) {
+    if (t.type === "order") {
+      const a = agg(t.date, t.sku);
+      a.units += t.qty; a.orders += 1;
+      a.revenue += t.productSales + t.shipping + t.promo;
+      a.referral += -t.sellingFees;
+      a.fba += -t.fbaFees;
+      a.other += -t.otherFees;
+      a.cogs += t.qty * cogsAt(t.sku, t.date);
+      if (t.sku !== "__acct__") {
+        if (!skuInfo.has(t.sku)) skuInfo.set(t.sku, { name: t.desc, revSum: 0, unitSum: 0, fbaSum: 0 });
+        const s = skuInfo.get(t.sku);
+        if (!s.name && t.desc) s.name = t.desc;
+        s.revSum += t.productSales; s.unitSum += t.qty; s.fbaSum += -t.fbaFees;
+      }
+    } else if (t.type === "refund") {
+      const a = agg(t.date, t.sku);
+      a.refundUnits += t.qty;
+      a.refundAmt += -t.total; // refund totals are negative in the report
+    } else if (t.type.includes("adjustment") && t.total > 0) {
+      reimbursements.push({ sku: t.sku === "__acct__" ? "Account" : t.sku, type: t.desc || "Reimbursement", units: t.qty, est: t.total, age: niceDate(t.date) });
+      agg(t.date, "__acct__").other -= t.total; // credits reduce fee costs
+    } else {
+      agg(t.date, t.sku).other += -t.total; // service/storage/subscription fees
+    }
+  }
+
+  for (const ad of ads) agg(ad.date, ad.sku).ppc += ad.spend;
+
+  const days = [...byDate.entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+    .map(([date, m]) => ({ date, rows: [...m.values()] }));
+
+  const products = [...skuInfo.entries()].map(([sku, s]) => ({
+    sku, asin: "", emoji: "📦",
+    name: s.name || sku,
+    price: s.unitSum > 0 ? s.revSum / s.unitSum : 0,
+    fbaFee: s.unitSum > 0 ? s.fbaSum / s.unitSum : 0,
+    stock: Object.prototype.hasOwnProperty.call(invMap, sku) ? invMap[sku] : null,
+    leadTimeDays: 45, safetyDays: 14,
+    cogsPeriods: cogsMap[sku] || [],
+    missingCogs: !(cogsMap[sku] && cogsMap[sku].length),
+  })).sort((a, b) => (a.sku < b.sku ? -1 : 1));
+
+  const refundEvents = returns.length
+    ? returns.slice(-20).reverse().map((r) => {
+        const p = products.find((x) => x.sku === r.sku);
+        return { date: r.date, sku: r.sku, units: r.qty, amount: r.qty * (p ? p.price : 0), reason: r.reason };
+      })
+    : days.flatMap((d) => d.rows.filter((r) => r.refundUnits > 0).map((r) => ({ date: d.date, sku: r.sku, units: r.refundUnits, amount: r.refundAmt, reason: "Upload the Customer Returns report for reasons" }))).slice(-20).reverse();
+
+  const lastDate = days.length ? days[days.length - 1].date : dstr(new Date());
+  return { products, days, refundEvents, reimbursements: reimbursements.slice(-15).reverse(), today: new Date(lastDate + "T00:00:00") };
+}
+
+/* ============================================================
+   MOCK DATA PROVIDER (demo mode until reports are uploaded)
+   ============================================================ */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function MockDataProvider() {
+  const rand = mulberry32(20260715);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const products = [
+    { sku: "BCB-SET-3", asin: "B0CBAMBOO1", emoji: "🪵", name: "Bamboo Cutting Board Set (3-pc)", price: 34.99, fbaFee: 6.15, baseVel: 14, acos: 0.14, stock: 412 },
+    { sku: "SIL-MAT-2", asin: "B0CSILMAT2", emoji: "🧑‍🍳", name: "Silicone Baking Mats (2-pack)", price: 15.99, fbaFee: 3.85, baseVel: 22, acos: 0.21, stock: 188 },
+    { sku: "KNF-SHRP1", asin: "B0CKNIFES1", emoji: "🔪", name: "Pro Knife Sharpener", price: 24.5, fbaFee: 4.4, baseVel: 9, acos: 0.28, stock: 640 },
+    { sku: "SPC-RACK1", asin: "B0CSPICER1", emoji: "🧂", name: "Rotating Spice Rack (20 jars)", price: 42.99, fbaFee: 7.9, baseVel: 7, acos: 0.17, stock: 96 },
+    { sku: "GLS-STRW8", asin: "B0CGLASSS8", emoji: "🥤", name: "Glass Straws (8-pack)", price: 12.99, fbaFee: 3.2, baseVel: 18, acos: 0.33, stock: 51 },
+    { sku: "CST-IRON1", asin: "B0CCASTIR1", emoji: "🍳", name: "Cast Iron Skillet 10\"", price: 29.99, fbaFee: 8.6, baseVel: 11, acos: 0.12, stock: 305 },
+    { sku: "HRB-SCIS1", asin: "B0CHERBSC1", emoji: "🌿", name: "Herb Scissors + Cover", price: 9.99, fbaFee: 2.9, baseVel: 16, acos: 0.4, stock: 0 },
+    { sku: "OIL-DISP2", asin: "B0COILDIS2", emoji: "🫒", name: "Olive Oil Dispenser (2-pack)", price: 18.99, fbaFee: 4.1, baseVel: 12, acos: 0.19, stock: 233 },
+  ].map((p) => {
+    const c0 = +(p.price * (0.22 + rand() * 0.1)).toFixed(2);
+    const cutoff = new Date(today); cutoff.setDate(cutoff.getDate() - 40 - Math.floor(rand() * 20));
+    return { ...p, leadTimeDays: 45, safetyDays: 14, missingCogs: false, cogsPeriods: [{ from: "2025-01-01", cost: c0 }, { from: dstr(cutoff), cost: +(c0 * 1.07).toFixed(2) }] };
+  });
+  const cogsAt = (p, iso) => { let c = p.cogsPeriods[0].cost; for (const cp of p.cogsPeriods) if (cp.from <= iso) c = cp.cost; return c; };
+  const days = [];
+  for (let i = 89; i >= 0; i--) {
+    const date = new Date(today); date.setDate(date.getDate() - i);
+    const iso = dstr(date);
+    const weekend = [0, 6].includes(date.getDay()) ? 1.18 : 1;
+    const season = 1 + 0.22 * Math.sin(((89 - i) / 90) * Math.PI * 2 + 1.2);
+    days.push({
+      date: iso,
+      rows: products.map((p) => {
+        const units = Math.max(0, Math.round(p.baseVel * weekend * season * (0.65 + rand() * 0.75)));
+        const revenue = units * p.price;
+        const refundUnits = rand() < 0.55 ? Math.round(units * (0.02 + rand() * 0.035)) : 0;
+        return { sku: p.sku, units, revenue, orders: Math.round(units * 0.93), referral: revenue * 0.15, fba: units * p.fbaFee, other: revenue * 0.021, refundUnits, refundAmt: refundUnits * p.price, ppc: revenue * p.acos * (0.75 + rand() * 0.5), cogs: units * cogsAt(p, iso) };
+      }),
+    });
+  }
+  const reasons = ["Defective", "No longer needed", "Wrong size/color", "Damaged in transit", "Not as described"];
+  const refundEvents = [];
+  for (let i = days.length - 1; i >= 0 && refundEvents.length < 14; i--)
+    for (const r of days[i].rows)
+      if (r.refundUnits > 0 && refundEvents.length < 14)
+        refundEvents.push({ date: days[i].date, sku: r.sku, units: r.refundUnits, amount: r.refundAmt, reason: reasons[Math.floor(rand() * reasons.length)] });
+  const reimbursements = [
+    { sku: "SIL-MAT-2", type: "Lost in warehouse", units: 6, est: 81.5, age: "38 days" },
+    { sku: "CST-IRON1", type: "Damaged by carrier", units: 3, est: 76.5, age: "21 days" },
+    { sku: "BCB-SET-3", type: "Refund issued, item never returned", units: 4, est: 139.96, age: "52 days" },
+  ];
+  return { products, days, refundEvents, reimbursements, today };
+}
+
+/* ============================================================
+   P&L MATH — shared by both data sources
+   ============================================================ */
+function periodTotals(data, fromIso, toIso, expenses, skuFilter) {
+  const t = { revenue: 0, units: 0, orders: 0, referral: 0, fba: 0, other: 0, refunds: 0, ppc: 0, cogs: 0, opex: 0 };
+  let nDays = 0;
+  for (const d of data.days) {
+    if (d.date < fromIso || d.date > toIso) continue;
+    nDays++;
+    for (const r of d.rows) {
+      if (skuFilter && r.sku !== skuFilter) continue;
+      t.revenue += r.revenue; t.units += r.units; t.orders += r.orders;
+      t.referral += r.referral; t.fba += r.fba; t.other += r.other;
+      t.refunds += r.refundAmt; t.ppc += r.ppc; t.cogs += r.cogs;
+    }
+  }
+  for (const e of expenses) {
+    if (skuFilter && e.scope !== skuFilter) continue;
+    if (e.freq === "monthly") t.opex += (e.amount / 30.44) * nDays;
+    else if (e.date && e.date >= fromIso && e.date <= toIso) t.opex += e.amount;
+  }
+  const fees = t.referral + t.fba + t.other;
+  t.payout = t.revenue - fees - t.refunds;
+  t.net = t.revenue - fees - t.refunds - t.ppc - t.cogs - t.opex;
+  t.margin = t.revenue > 0 ? t.net / t.revenue : 0;
+  t.roi = t.cogs > 0 ? t.net / t.cogs : 0;
+  t.days = nDays;
+  return t;
+}
+
+function monthRange(base, offset) {
+  const from = new Date(base.getFullYear(), base.getMonth() + offset, 1);
+  const to = offset === 0 ? base : new Date(base.getFullYear(), base.getMonth() + offset + 1, 0);
+  return [dstr(from), dstr(to)];
+}
+
+/* ============================================================
+   THEME + PRIMITIVES
+   ============================================================ */
+const THEMES = {
+  dark: { bg: "#0D1321", panel: "#151C2E", panel2: "#1B2338", line: "#26304A", ink: "#E9EDF6", mut: "#8B96AE", green: "#3DD68C", red: "#FF7B72", amber: "#F5B94C", blue: "#6CA8FF", chartGrid: "#232D45" },
+  light: { bg: "#F3F5F9", panel: "#FFFFFF", panel2: "#EEF1F7", line: "#DDE3EE", ink: "#1B2334", mut: "#67718A", green: "#0E9F62", red: "#D64545", amber: "#B07914", blue: "#2563EB", chartGrid: "#E3E8F1" },
+};
+
+const Money = ({ v, T, bold, size }) => (
+  <span style={{ color: v < 0 ? T.red : v > 0 ? T.green : T.mut, fontWeight: bold ? 700 : 500, fontSize: size, fontVariantNumeric: "tabular-nums" }}>{fmt(v)}</span>
+);
+
+const Panel = ({ T, children, style }) => (
+  <div style={{ background: T.panel, border: `1px solid ${T.line}`, borderRadius: 10, padding: 16, ...style }}>{children}</div>
+);
+
+const SectionTitle = ({ T, children, right }) => (
+  <div className="flex ic jb wrap g2 mb3">
+    <div style={{ color: T.mut, fontSize: 11, letterSpacing: "0.12em", textTransform: "uppercase", fontWeight: 700 }}>{children}</div>
+    {right}
+  </div>
+);
+
+const Pill = ({ T, color, children }) => (
+  <span style={{ fontSize: 11, padding: "2px 8px", borderRadius: 999, color, border: `1px solid ${color}`, fontWeight: 700, whiteSpace: "nowrap" }}>{children}</span>
+);
+
+/* ---------- SVG combo chart (bars = sales, line = profit) ---------- */
+function ComboChart({ data, T, height }) {
+  const W = 900, H = height || 260, padL = 52, padR = 10, padT = 12, padB = 26;
+  const iw = W - padL - padR, ih = H - padT - padB;
+  const vals = data.flatMap((d) => [d.sales, d.profit, 0]);
+  const max = Math.max(...vals, 1);
+  const min = Math.min(...vals, 0);
+  const span = max - min || 1;
+  const y = (v) => padT + ih - ((v - min) / span) * ih;
+  const n = Math.max(data.length, 1);
+  const slot = iw / n;
+  const bw = Math.max(2, slot * 0.6);
+  const shortMoney = (v) => (v < 0 ? "−$" : "$") + (Math.abs(v) >= 1000 ? (Math.abs(v) / 1000).toFixed(Math.abs(v) >= 10000 ? 0 : 1) + "k" : Math.round(Math.abs(v)));
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => min + f * span);
+  const line = data.map((d, i) => `${(padL + slot * i + slot / 2).toFixed(1)},${y(d.profit).toFixed(1)}`).join(" ");
+  const labelEvery = Math.max(1, Math.ceil(n / 8));
+  return (
+    <div>
+      <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto", display: "block" }} role="img" aria-label="Sales and profit chart">
+        {ticks.map((tv, i) => (
+          <g key={i}>
+            <line x1={padL} x2={W - padR} y1={y(tv)} y2={y(tv)} stroke={T.chartGrid} strokeWidth="1" />
+            <text x={padL - 6} y={y(tv) + 3} textAnchor="end" fontSize="10" fill={T.mut}>{shortMoney(tv)}</text>
+          </g>
+        ))}
+        {min < 0 && <line x1={padL} x2={W - padR} y1={y(0)} y2={y(0)} stroke={T.mut} strokeWidth="1" strokeDasharray="3,3" />}
+        {data.map((d, i) => {
+          const x = padL + slot * i + (slot - bw) / 2;
+          const y0 = y(Math.max(0, Math.min(d.sales, 0) === 0 ? 0 : d.sales));
+          const top = y(Math.max(d.sales, 0));
+          const bot = y(Math.min(d.sales, 0));
+          return (
+            <g key={i}>
+              <rect x={x} y={top} width={bw} height={Math.max(1, bot - top)} fill={T.blue} opacity="0.5" rx="2">
+                <title>{`${d.label}\nSales: ${fmt(d.sales)}\nProfit: ${fmt(d.profit)}`}</title>
+              </rect>
+              {i % labelEvery === 0 && (
+                <text x={padL + slot * i + slot / 2} y={H - 8} textAnchor="middle" fontSize="10" fill={T.mut}>{d.label}</text>
+              )}
+            </g>
+          );
+        })}
+        <polyline points={line} fill="none" stroke={T.green} strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" />
+        {data.map((d, i) => (
+          <circle key={"c" + i} cx={padL + slot * i + slot / 2} cy={y(d.profit)} r="6" fill="transparent">
+            <title>{`${d.label}\nSales: ${fmt(d.sales)}\nProfit: ${fmt(d.profit)}`}</title>
+          </circle>
+        ))}
+      </svg>
+      <div className="flex ic g5" style={{ fontSize: 12, color: T.mut, justifyContent: "center", paddingTop: 4 }}>
+        <span className="flex ic g1"><span style={{ width: 12, height: 8, background: T.blue, opacity: 0.5, borderRadius: 2, display: "inline-block" }} /> Sales</span>
+        <span className="flex ic g1"><span style={{ width: 12, height: 3, background: T.green, borderRadius: 2, display: "inline-block" }} /> Net profit</span>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================
+   MAIN APP
+   ============================================================ */
+function App() {
+  const mock = useMemo(() => MockDataProvider(), []);
+  const [mode, setMode] = useState("dark");
+  const T = THEMES[mode];
+  const [tab, setTab] = useState("Dashboard");
+  const [drill, setDrill] = useState(null);
+  const [selPeriod, setSelPeriod] = useState("This month");
+  const [gran, setGran] = useState("daily");
+  const [sortKey, setSortKey] = useState("net");
+
+  /* ---- upload state (in-memory; a deployed version would persist) ---- */
+  const [txns, setTxns] = useState([]);
+  const [txnKeys] = useState(() => new Set());
+  const [returns, setReturns] = useState([]);
+  const [retKeys] = useState(() => new Set());
+  const [ads, setAds] = useState([]);
+  const [adKeys] = useState(() => new Set());
+  const [invMap, setInvMap] = useState({});
+  const [biz, setBiz] = useState([]);
+  const [cogsMap, setCogsMap] = useState({});
+  const [expenses, setExpenses] = useState([
+    { id: 1, name: "Virtual assistant", amount: 450, freq: "monthly", scope: "Account", date: null },
+    { id: 2, name: "Software subscriptions", amount: 89, freq: "monthly", scope: "Account", date: null },
+  ]);
+  const [uploadLog, setUploadLog] = useState([]);
+  const fileRef = useRef(null);
+
+  const hasRealData = txns.length > 0;
+
+  const data = useMemo(
+    () => (hasRealData ? buildFromUploads({ txns, returns, invMap, ads, cogsMap }) : mock),
+    [hasRealData, txns, returns, invMap, ads, cogsMap, mock]
+  );
+
+  /* ---- file handling ---- */
+  async function handleFiles(fileList) {
+    for (const file of Array.from(fileList)) {
+      let text = "";
+      try {
+        if (/\.xlsx?$/i.test(file.name)) {
+          const buf = await file.arrayBuffer();
+          const wb = XLSX.read(buf, { type: "array" });
+          text = XLSX.utils.sheet_to_csv(wb.Sheets[wb.SheetNames[0]]);
+        } else {
+          text = await file.text();
+        }
+      } catch (e) {
+        setUploadLog((l) => [{ file: file.name, type: "unreadable", added: 0, dupes: 0, range: "—" }, ...l]);
+        continue;
+      }
+
+      const { type, rows } = detectAndParse(text);
+      let added = 0, dupes = 0, range = "—";
+      const dateRange = (recs) => {
+        const ds = recs.map((r) => r.date).filter(Boolean).sort();
+        return ds.length ? `${niceDate(ds[0])} – ${niceDate(ds[ds.length - 1])}` : "—";
+      };
+
+      if (type === "transactions") {
+        const recs = normalizeTransactions(rows);
+        const fresh = [];
+        for (const r of recs) { if (txnKeys.has(r.key)) dupes++; else { txnKeys.add(r.key); fresh.push(r); added++; } }
+        if (fresh.length) setTxns((p) => [...p, ...fresh]);
+        range = dateRange(recs);
+      } else if (type === "returns") {
+        const recs = normalizeReturns(rows);
+        const fresh = [];
+        for (const r of recs) { if (retKeys.has(r.key)) dupes++; else { retKeys.add(r.key); fresh.push(r); added++; } }
+        if (fresh.length) setReturns((p) => [...p, ...fresh]);
+        range = dateRange(recs);
+      } else if (type === "inventory") {
+        const map = normalizeInventory(rows);
+        added = Object.keys(map).length;
+        setInvMap((p) => ({ ...p, ...map }));
+        range = "snapshot";
+      } else if (type === "ads") {
+        const recs = normalizeAds(rows);
+        const fresh = [];
+        for (const r of recs) { if (adKeys.has(r.key)) dupes++; else { adKeys.add(r.key); fresh.push(r); added++; } }
+        if (fresh.length) setAds((p) => [...p, ...fresh]);
+        range = dateRange(recs);
+      } else if (type === "business") {
+        const recs = normalizeBusiness(rows);
+        added = recs.length;
+        setBiz((p) => [...p, ...recs]);
+        range = dateRange(recs);
+      }
+
+      setUploadLog((l) => [{ file: file.name, type, added, dupes, range }, ...l]);
+    }
+    if (fileRef.current) fileRef.current.value = "";
+  }
+
+  /* ---- period plumbing (anchored to the latest date in the data) ---- */
+  const today = data.today;
+  const yest = new Date(today); yest.setDate(yest.getDate() - 1);
+  const [tmFrom] = monthRange(today, 0);
+  const [lmFrom, lmTo] = monthRange(today, -1);
+  const l30 = new Date(today); l30.setDate(l30.getDate() - 29);
+  const products = data.products;
+
+  const periods = {
+    [hasRealData ? "Latest day" : "Today"]: [dstr(today), dstr(today)],
+    [hasRealData ? "Prior day" : "Yesterday"]: [dstr(yest), dstr(yest)],
+    "This month": [tmFrom, dstr(today)],
+    "Last month": [lmFrom, lmTo],
+    "Last 30 days": [dstr(l30), dstr(today)],
+  };
+  const activePeriod = periods[selPeriod] ? selPeriod : "This month";
+  const [curFrom, curTo] = periods[activePeriod];
+  const tiles = Object.fromEntries(Object.entries(periods).map(([k, [f, t]]) => [k, periodTotals(data, f, t, expenses)]));
+  const cur = tiles[activePeriod];
+
+  const prodStats = products.map((p) => ({ p, t: periodTotals(data, curFrom, curTo, expenses, p.sku) })).sort((a, b) => b.t[sortKey] - a.t[sortKey]);
+
+  const chart = useMemo(() => {
+    const opexDay = expenses.filter((e) => e.freq === "monthly").reduce((s, e) => s + e.amount / 30.44, 0);
+    const daily = data.days.map((d) => {
+      let rev = 0, cost = 0;
+      for (const r of d.rows) { rev += r.revenue; cost += r.referral + r.fba + r.other + r.refundAmt + r.ppc + r.cogs; }
+      return { label: niceDate(d.date), sales: Math.round(rev), profit: Math.round(rev - cost - opexDay) };
+    });
+    if (gran === "daily") return daily.slice(-30);
+    const bucket = gran === "weekly" ? 7 : 30;
+    const out = [];
+    for (let i = daily.length; i > 0; i -= bucket) {
+      const chunk = daily.slice(Math.max(0, i - bucket), i);
+      out.unshift({ label: chunk[0].label, sales: chunk.reduce((s, c) => s + c.sales, 0), profit: chunk.reduce((s, c) => s + c.profit, 0) });
+    }
+    return out.slice(-13);
+  }, [gran, expenses, data.days]);
+
+  const inv = products.map((p) => {
+    const t30 = periodTotals(data, dstr(l30), dstr(today), expenses, p.sku);
+    const vel = t30.units / 30;
+    const stock = p.stock;
+    const daysLeft = stock == null ? null : vel > 0 ? stock / vel : 999;
+    const reorderIn = daysLeft == null ? null : Math.round(daysLeft - p.leadTimeDays - p.safetyDays);
+    const status = stock == null ? "No inventory data" : stock === 0 ? "Out of stock" : reorderIn <= 0 ? "Urgent" : reorderIn <= 14 ? "Reorder soon" : "OK";
+    const reorderQty = stock == null ? 0 : Math.max(0, Math.round(vel * (p.leadTimeDays + p.safetyDays + 60) - stock));
+    return { p, vel, daysLeft, reorderIn, status, reorderQty };
+  });
+
+  const ppcRows = products.map((p) => {
+    const t = periodTotals(data, dstr(l30), dstr(today), expenses, p.sku);
+    const acos = t.revenue > 0 ? t.ppc / t.revenue : 0;
+    const lastCogs = p.cogsPeriods.length ? p.cogsPeriods[p.cogsPeriods.length - 1].cost : 0;
+    const perUnitMargin = p.price - p.price * 0.171 - p.fbaFee - lastCogs;
+    const beAcos = p.price > 0 ? perUnitMargin / p.price : 0;
+    return { p, spend: t.ppc, sales: t.revenue, acos, beAcos, over: acos > beAcos && t.ppc > 0 };
+  }).sort((a, b) => b.spend - a.spend);
+
+  const alerts = [];
+  if (hasRealData) products.filter((p) => p.missingCogs).forEach((p) => alerts.push({ type: "COGS missing", detail: `${p.sku}: profit is overstated until you set a cost. Open the product to add it.`, sev: "high" }));
+  for (let i = Math.max(0, data.days.length - 14); i < data.days.length; i++) {
+    const d = data.days[i];
+    const t = periodTotals(data, d.date, d.date, expenses);
+    if (t.net < 0 && t.revenue > 0) alerts.push({ type: "Negative profit day", detail: `${niceDate(d.date)}: net ${fmt(t.net)}`, sev: "high" });
+  }
+  inv.filter((r) => r.status === "Out of stock").forEach((r) => alerts.push({ type: "Out of stock", detail: `${r.p.sku} — ${r.p.name}`, sev: "high" }));
+  inv.filter((r) => r.status === "Urgent").forEach((r) => alerts.push({ type: "Reorder overdue", detail: `${r.p.sku}: ~${Math.round(r.daysLeft)} days of stock left`, sev: "high" }));
+  inv.filter((r) => r.status === "Reorder soon").forEach((r) => alerts.push({ type: "Reorder window opening", detail: `${r.p.sku}: order within ${r.reorderIn} days`, sev: "med" }));
+  ppcRows.filter((r) => r.over).forEach((r) => alerts.push({ type: "ACoS above break-even", detail: `${r.p.sku}: ${pct(r.acos)} vs break-even ${pct(r.beAcos)}`, sev: "med" }));
+
+  /* ---- coverage summary ---- */
+  const coverage = [
+    { label: "Transactions", ok: txns.length > 0, detail: txns.length ? `${txns.length.toLocaleString()} rows through ${niceDate(txns.map((t) => t.date).sort().pop())}` : "not uploaded — powers the entire P&L" },
+    { label: "PPC / Ads", ok: ads.length > 0, detail: ads.length ? `${ads.length.toLocaleString()} rows through ${niceDate(ads.map((a) => a.date).sort().pop())}` : "not uploaded — ad spend will read $0" },
+    { label: "Inventory", ok: Object.keys(invMap).length > 0, detail: Object.keys(invMap).length ? `${Object.keys(invMap).length} SKUs (snapshot)` : "not uploaded — no stock alerts" },
+    { label: "Returns", ok: returns.length > 0, detail: returns.length ? `${returns.length} return events` : "optional — adds refund reasons" },
+    { label: "Business report", ok: biz.length > 0, detail: biz.length ? `${biz.length} days of sessions` : "optional — adds sessions/traffic" },
+    { label: "COGS", ok: hasRealData && products.some((p) => !p.missingCogs), detail: hasRealData ? `${products.filter((p) => !p.missingCogs).length}/${products.length} SKUs have costs` : "enter per SKU after uploading" },
+  ];
+
+  const guide = [
+    { name: "Transaction report", where: "Payments → Reports Repository → Transaction (date range)", powers: "Sales, all Amazon fees, refunds, reimbursements — the core P&L", need: "Required" },
+    { name: "Sponsored Products report", where: "Advertising → Reports (daily granularity, include Advertised SKU)", powers: "PPC spend, ACoS vs break-even", need: "Recommended" },
+    { name: "Manage FBA Inventory", where: "Reports → Fulfillment → Manage FBA Inventory", powers: "Stock levels, reorder alerts", need: "Recommended" },
+    { name: "Customer Returns", where: "Reports → Fulfillment → Customer Returns", powers: "Refund reasons on the Refunds tab", need: "Optional" },
+    { name: "Sales & Traffic (Business report)", where: "Reports → Business Reports → Detail Page Sales & Traffic (by day)", powers: "Sessions / traffic context", need: "Optional" },
+  ];
+
+  const tabs = ["Dashboard", "Imports", "Products", "Expenses", "PPC", "Inventory", "Refunds", "Alerts"];
+  const badgeStyle = { fontSize: 10, background: T.red, color: "#fff", borderRadius: 999, padding: "1px 6px", marginLeft: 5, fontWeight: 800 };
+
+  /* ============================ RENDER ============================ */
+  return (
+    <div style={{ background: T.bg, color: T.ink, minHeight: "100vh", fontFamily: "ui-sans-serif, system-ui, sans-serif" }}>
+      {/* header */}
+      <div style={{ borderBottom: `1px solid ${T.line}`, background: T.panel }}>
+        <div className="container flex ic jb wrap g2 py3">
+          <div className="flex ic g2">
+            <div style={{ width: 26, height: 26, borderRadius: 7, background: T.green, color: "#0D1321", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 900, fontFamily: "ui-monospace, monospace" }}>Σ</div>
+            <div style={{ fontWeight: 800 }}>LedgerPilot</div>
+            <div style={{ color: T.mut, fontSize: 12 }}>
+              {hasRealData ? `· your data · through ${niceDate(dstr(today))}` : "· sample data"}
+            </div>
+          </div>
+          <button onClick={() => setMode(mode === "dark" ? "light" : "dark")}
+            style={{ border: `1px solid ${T.line}`, background: T.panel2, color: T.ink, borderRadius: 8, padding: "4px 12px", fontSize: 12, cursor: "pointer" }}>
+            {mode === "dark" ? "☀ Light" : "🌙 Dark"}
+          </button>
+        </div>
+        <div className="container flex g1 scrollx">
+          {tabs.map((t) => {
+            const active = tab === t;
+            return (
+              <button key={t} onClick={() => { setTab(t); setDrill(null); }}
+                style={{ padding: "8px 14px", fontSize: 13, cursor: "pointer", whiteSpace: "nowrap", color: active ? T.ink : T.mut, fontWeight: active ? 700 : 500, background: "transparent", border: "none", borderBottom: `2px solid ${active ? T.green : "transparent"}` }}>
+                {t}
+                {t === "Alerts" && alerts.length > 0 && <span style={badgeStyle}>{alerts.length}</span>}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="container flex col g5 py5">
+
+        {/* demo banner */}
+        {!hasRealData && tab !== "Imports" && (
+          <div style={{ background: T.panel2, border: `1px dashed ${T.amber}`, borderRadius: 10, padding: "10px 14px", fontSize: 13, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            <span><b style={{ color: T.amber }}>Sample data.</b> Upload your Seller Central reports to see your real numbers.</span>
+            <button onClick={() => setTab("Imports")} style={{ background: T.amber, color: "#0D1321", border: "none", borderRadius: 6, padding: "5px 12px", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
+              Go to Imports →
+            </button>
+          </div>
+        )}
+
+        {/* ================= IMPORTS ================= */}
+        {tab === "Imports" && (
+          <React.Fragment>
+            <Panel T={T}>
+              <SectionTitle T={T}>Upload reports</SectionTitle>
+              <div
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => { e.preventDefault(); handleFiles(e.dataTransfer.files); }}
+                onClick={() => fileRef.current && fileRef.current.click()}
+                style={{ border: `2px dashed ${T.line}`, borderRadius: 12, padding: "34px 16px", textAlign: "center", cursor: "pointer", background: T.panel2 }}>
+                <div style={{ fontSize: 28 }}>📂</div>
+                <div style={{ fontWeight: 700, marginTop: 6 }}>Drop Seller Central report files here, or click to browse</div>
+                <div style={{ fontSize: 12, color: T.mut, marginTop: 4 }}>
+                  .csv, .txt, .xlsx — report type is detected automatically, duplicates are skipped, upload as many as you like
+                </div>
+                <input ref={fileRef} type="file" multiple accept=".csv,.txt,.tsv,.xlsx,.xls" style={{ display: "none" }}
+                  onChange={(e) => handleFiles(e.target.files)} />
+              </div>
+              <div style={{ fontSize: 12, color: T.mut, marginTop: 10 }}>
+                🔒 Everything is processed in your browser — files are never sent to a server. ⚠ Data lives in memory only: refreshing the page clears it, so re-upload your files each session (or ask for the persistent version).
+              </div>
+            </Panel>
+
+            <Panel T={T}>
+              <SectionTitle T={T}>Data coverage</SectionTitle>
+              <div className="grid2">
+                {coverage.map((c) => (
+                  <div key={c.label} className="flex is g2" style={{ fontSize: 13, background: T.panel2, borderRadius: 8, padding: "8px 10px" }}>
+                    <span style={{ color: c.ok ? T.green : T.mut }}>{c.ok ? "●" : "○"}</span>
+                    <div>
+                      <b>{c.label}</b>
+                      <div style={{ fontSize: 12, color: T.mut }}>{c.detail}</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Panel>
+
+            <Panel T={T}>
+              <SectionTitle T={T}>What to download from Seller Central</SectionTitle>
+              {guide.map((g) => (
+                <div key={g.name} className="flex is g3 wrap" style={{ padding: "8px 2px", borderBottom: `1px solid ${T.line}`, fontSize: 13 }}>
+                  <div style={{ width: 230, minWidth: 180 }}>
+                    <div style={{ fontWeight: 700 }}>{g.name}</div>
+                    <Pill T={T} color={g.need === "Required" ? T.red : g.need === "Recommended" ? T.amber : T.mut}>{g.need}</Pill>
+                  </div>
+                  <div style={{ flex: 1, minWidth: 200 }}>
+                    <div style={{ color: T.mut, fontSize: 12 }}>{g.where}</div>
+                    <div style={{ fontSize: 12, marginTop: 2 }}>Powers: {g.powers}</div>
+                  </div>
+                </div>
+              ))}
+              <div style={{ fontSize: 12, color: T.mut, paddingTop: 10 }}>
+                COGS and off-Amazon expenses can't be downloaded from Amazon — enter COGS per product in the <b>Products</b> tab and expenses in the <b>Expenses</b> tab.
+              </div>
+            </Panel>
+
+            {uploadLog.length > 0 && (
+              <Panel T={T}>
+                <SectionTitle T={T}>Upload history (this session)</SectionTitle>
+                {uploadLog.map((u, i) => (
+                  <div key={i} className="flex ic g3 wrap" style={{ padding: "7px 2px", borderBottom: `1px solid ${T.line}`, fontSize: 13 }}>
+                    <div style={{ flex: 1, minWidth: 160, fontWeight: 600, overflowWrap: "anywhere" }}>{u.file}</div>
+                    <div style={{ width: 130 }}>
+                      <Pill T={T} color={u.type === "unknown" || u.type === "unreadable" ? T.red : T.green}>
+                        {u.type === "transactions" ? "Transaction" : u.type === "returns" ? "Returns" : u.type === "inventory" ? "Inventory" : u.type === "ads" ? "PPC / Ads" : u.type === "business" ? "Business" : "Not recognized"}
+                      </Pill>
+                    </div>
+                    <div style={{ width: 140, fontSize: 12, color: T.mut }}>{u.range}</div>
+                    <div style={{ width: 150, fontSize: 12, textAlign: "right", color: T.mut }}>
+                      {u.type === "unknown" ? "check the file format" : u.type === "unreadable" ? "could not read file" : `${u.added} added · ${u.dupes} duplicates`}
+                    </div>
+                  </div>
+                ))}
+              </Panel>
+            )}
+          </React.Fragment>
+        )}
+
+        {/* ================= DASHBOARD ================= */}
+        {tab === "Dashboard" && (
+          <React.Fragment>
+            <div className="tiles">
+              {Object.entries(tiles).map(([name, t]) => {
+                const active = activePeriod === name;
+                return (
+                  <button key={name} onClick={() => setSelPeriod(name)}
+                    style={{ textAlign: "left", cursor: "pointer", borderRadius: 10, padding: 12, background: active ? T.panel2 : T.panel, border: `1px solid ${active ? T.green : T.line}`, color: T.ink }}>
+                    <div style={{ color: T.mut, fontSize: 11, textTransform: "uppercase", letterSpacing: "0.08em", fontWeight: 700 }}>{name}</div>
+                    <div style={{ fontSize: 13, marginTop: 6, fontVariantNumeric: "tabular-nums" }}>Sales {fmt(t.revenue)}</div>
+                    <div style={{ fontSize: 12, color: T.mut, fontVariantNumeric: "tabular-nums" }}>{t.units} units · {t.orders} orders</div>
+                    <div style={{ marginTop: 6, fontSize: 17 }}><Money v={t.net} T={T} bold /></div>
+                    <div style={{ fontSize: 12, color: t.net < 0 ? T.red : T.mut }}>margin {pct(t.margin)}</div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <Panel T={T}>
+              <SectionTitle T={T}>P&L breakdown — {activePeriod}</SectionTitle>
+              {(() => {
+                const rows = [
+                  ["Gross revenue", cur.revenue, T.blue],
+                  ["Referral fees", -cur.referral, T.red],
+                  ["FBA fulfillment fees", -cur.fba, T.red],
+                  ["Other Amazon fees", -cur.other, T.red],
+                  ["Refunds", -cur.refunds, T.red],
+                  ["PPC spend", -cur.ppc, T.amber],
+                  ["Cost of goods", -cur.cogs, T.amber],
+                  ["Operating expenses", -cur.opex, T.amber],
+                ];
+                const max = Math.max(cur.revenue, 1);
+                return (
+                  <div className="flex col g1">
+                    {rows.map(([label, v, color]) => (
+                      <div key={label} className="flex ic g3">
+                        <div style={{ width: 170, fontSize: 13, color: T.mut, flexShrink: 0 }}>{label}</div>
+                        <div style={{ flex: 1, height: 14, background: T.panel2, borderRadius: 4, overflow: "hidden" }}>
+                          <div style={{ width: `${Math.min(100, (Math.abs(v) / max) * 100)}%`, height: "100%", background: color, opacity: 0.85 }} />
+                        </div>
+                        <div style={{ width: 90, textAlign: "right", fontSize: 13, fontVariantNumeric: "tabular-nums", color: v < 0 ? T.red : T.ink, flexShrink: 0 }}>{fmt(v)}</div>
+                      </div>
+                    ))}
+                    <div className="flex ic wrap g6" style={{ borderTop: `1px solid ${T.line}`, marginTop: 8, paddingTop: 10 }}>
+                      <div><span style={{ color: T.mut, fontSize: 12 }}>Net profit </span><Money v={cur.net} T={T} bold size={20} /></div>
+                      <div style={{ fontSize: 13, color: T.mut }}>Margin <b style={{ color: T.ink }}>{pct(cur.margin)}</b></div>
+                      <div style={{ fontSize: 13, color: T.mut }}>ROI <b style={{ color: T.ink }}>{pct(cur.roi)}</b></div>
+                      <div style={{ fontSize: 13, color: T.mut }}>Est. payout <b style={{ color: T.ink }}>{fmt(cur.payout)}</b></div>
+                    </div>
+                    {hasRealData && products.some((p) => p.missingCogs) && (
+                      <div style={{ fontSize: 12, color: T.amber, paddingTop: 8 }}>
+                        ⚠ {products.filter((p) => p.missingCogs).length} SKU(s) have no COGS set — net profit is overstated. Add costs in the Products tab.
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+            </Panel>
+
+            <Panel T={T}>
+              <SectionTitle T={T} right={
+                <div className="flex g1">
+                  {["daily", "weekly", "monthly"].map((g) => (
+                    <button key={g} onClick={() => setGran(g)}
+                      style={{ fontSize: 12, padding: "3px 10px", borderRadius: 6, cursor: "pointer", border: `1px solid ${gran === g ? T.green : T.line}`, background: gran === g ? T.panel2 : "transparent", color: gran === g ? T.ink : T.mut }}>{g}</button>
+                  ))}
+                </div>
+              }>Sales vs. profit</SectionTitle>
+              <ComboChart data={chart} T={T} height={260} />
+            </Panel>
+
+            <Panel T={T}>
+              <SectionTitle T={T} right={
+                <select value={sortKey} onChange={(e) => setSortKey(e.target.value)}
+                  style={{ background: T.panel2, color: T.ink, border: `1px solid ${T.line}`, borderRadius: 6, fontSize: 12, padding: "3px 6px" }}>
+                  <option value="net">Sort: profit</option>
+                  <option value="revenue">Sort: revenue</option>
+                  <option value="units">Sort: units</option>
+                  <option value="margin">Sort: margin</option>
+                </select>
+              }>Products — {activePeriod}</SectionTitle>
+              {products.length === 0 && <div style={{ fontSize: 13, color: T.mut }}>No products yet — upload a transaction report in Imports.</div>}
+              <div className="flex col g1">
+                {prodStats.map(({ p, t }) => (
+                  <button key={p.sku} onClick={() => { setTab("Products"); setDrill(p.sku); }} className="flex ic g3 wrap"
+                    style={{ textAlign: "left", background: "transparent", border: "none", borderBottom: `1px solid ${T.line}`, padding: "8px 2px", cursor: "pointer", color: T.ink }}>
+                    <div style={{ fontSize: 20 }}>{p.emoji}</div>
+                    <div style={{ flex: 1, minWidth: 160 }}>
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>{p.name} {p.missingCogs && <span style={{ color: T.amber, fontSize: 11 }}>· COGS missing</span>}</div>
+                      <div style={{ fontSize: 11, color: T.mut }}>{p.sku}{p.asin ? " · " + p.asin : ""}</div>
+                    </div>
+                    <div style={{ width: 70, fontSize: 12, color: T.mut, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>{t.units} u</div>
+                    <div style={{ width: 90, fontSize: 13, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>{fmt(t.revenue)}</div>
+                    <div style={{ width: 90, textAlign: "right" }}><Money v={t.net} T={T} bold /></div>
+                    <div style={{ width: 60, fontSize: 12, textAlign: "right", color: t.margin < 0 ? T.red : T.mut }}>{pct(t.margin)}</div>
+                  </button>
+                ))}
+              </div>
+            </Panel>
+          </React.Fragment>
+        )}
+
+        {/* ================= PRODUCTS ================= */}
+        {tab === "Products" && !drill && (
+          <Panel T={T}>
+            <SectionTitle T={T}>All products — last 30 days of data</SectionTitle>
+            {products.length === 0 && <div style={{ fontSize: 13, color: T.mut }}>No products yet — upload a transaction report first.</div>}
+            <div className="flex col g1">
+              {products.map((p) => {
+                const t = periodTotals(data, dstr(l30), dstr(today), expenses, p.sku);
+                return (
+                  <button key={p.sku} onClick={() => setDrill(p.sku)} className="flex ic g3 wrap"
+                    style={{ textAlign: "left", background: "transparent", border: "none", borderBottom: `1px solid ${T.line}`, padding: "8px 2px", cursor: "pointer", color: T.ink }}>
+                    <div style={{ fontSize: 20 }}>{p.emoji}</div>
+                    <div style={{ flex: 1, minWidth: 160 }}>
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>{p.name}</div>
+                      <div style={{ fontSize: 11, color: T.mut }}>{p.sku} · avg price {fmt2(p.price)}</div>
+                    </div>
+                    {p.missingCogs && <Pill T={T} color={T.amber}>Set COGS</Pill>}
+                    <div style={{ width: 90, fontSize: 13, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>{fmt(t.revenue)}</div>
+                    <div style={{ width: 90, textAlign: "right" }}><Money v={t.net} T={T} bold /></div>
+                    <div style={{ width: 60, fontSize: 12, textAlign: "right", color: T.mut }}>{pct(t.margin)}</div>
+                  </button>
+                );
+              })}
+            </div>
+          </Panel>
+        )}
+
+        {tab === "Products" && drill && (() => {
+          const p = products.find((x) => x.sku === drill);
+          if (!p) return null;
+          const t = periodTotals(data, dstr(l30), dstr(today), expenses, p.sku);
+          const lastCogs = p.cogsPeriods.length ? p.cogsPeriods[p.cogsPeriods.length - 1].cost : 0;
+          const perUnit = [["Avg price", p.price], ["Referral fee (est)", -(p.price * 0.15)], ["FBA fee (avg)", -p.fbaFee], ["COGS", -lastCogs]];
+          const unitProfit = perUnit.reduce((s, [, v]) => s + v, 0);
+          const series = data.days.slice(-30).map((d) => {
+            const r = d.rows.find((x) => x.sku === p.sku) || { revenue: 0, referral: 0, fba: 0, other: 0, refundAmt: 0, ppc: 0, cogs: 0 };
+            return { label: niceDate(d.date), sales: Math.round(r.revenue), profit: Math.round(r.revenue - r.referral - r.fba - r.other - r.refundAmt - r.ppc - r.cogs) };
+          });
+          return (
+            <React.Fragment>
+              <button onClick={() => setDrill(null)} style={{ alignSelf: "flex-start", background: "transparent", border: "none", color: T.blue, cursor: "pointer", fontSize: 13, padding: 0 }}>← All products</button>
+              <Panel T={T}>
+                <div className="flex ic g3 wrap mb3">
+                  <div style={{ fontSize: 28 }}>{p.emoji}</div>
+                  <div style={{ flex: 1, minWidth: 180 }}>
+                    <div style={{ fontWeight: 700 }}>{p.name}</div>
+                    <div style={{ fontSize: 12, color: T.mut }}>{p.sku}{p.asin ? " · " + p.asin : ""}</div>
+                  </div>
+                  {p.missingCogs && <Pill T={T} color={T.amber}>COGS missing — profit overstated</Pill>}
+                </div>
+                <div className="grid4">
+                  {[["Revenue (30d)", fmt(t.revenue)], ["Net profit (30d)", fmt(t.net)], ["Margin", pct(t.margin)], ["Profit / unit (pre-PPC)", fmt2(unitProfit)]].map(([k, v]) => (
+                    <div key={k} style={{ background: T.panel2, borderRadius: 8, padding: 10 }}>
+                      <div style={{ fontSize: 11, color: T.mut }}>{k}</div>
+                      <div style={{ fontSize: 16, fontWeight: 700, fontVariantNumeric: "tabular-nums" }}>{v}</div>
+                    </div>
+                  ))}
+                </div>
+              </Panel>
+              <div className="grid2lg">
+                <Panel T={T}>
+                  <SectionTitle T={T}>Per-unit economics</SectionTitle>
+                  {perUnit.map(([k, v]) => (
+                    <div key={k} className="flex jb" style={{ fontSize: 13, padding: "5px 0", borderBottom: `1px solid ${T.line}` }}>
+                      <span style={{ color: T.mut }}>{k}</span>
+                      <span style={{ fontVariantNumeric: "tabular-nums", color: v < 0 ? T.red : T.ink }}>{fmt2(v)}</span>
+                    </div>
+                  ))}
+                  <div className="flex jb" style={{ fontSize: 14, paddingTop: 8, fontWeight: 700 }}>
+                    <span>Profit before PPC</span><Money v={unitProfit} T={T} bold />
+                  </div>
+                </Panel>
+                <Panel T={T}>
+                  <SectionTitle T={T}>COGS — cost per unit over time</SectionTitle>
+                  {p.cogsPeriods.length === 0 && <div style={{ fontSize: 13, color: T.amber, paddingBottom: 6 }}>No cost set. Enter your landed cost per unit (unit price + freight + duties).</div>}
+                  {p.cogsPeriods.map((cp, i) => (
+                    <div key={i} className="flex jb" style={{ fontSize: 13, padding: "5px 0", borderBottom: `1px solid ${T.line}` }}>
+                      <span style={{ color: T.mut }}>from {cp.from}</span>
+                      <span style={{ fontVariantNumeric: "tabular-nums" }}>{fmt2(cp.cost)}</span>
+                    </div>
+                  ))}
+                  <CogsEditor T={T} disabled={!hasRealData} onAdd={(cost, from) => {
+                    setCogsMap((m) => ({ ...m, [p.sku]: [...(m[p.sku] || []), { from: from || "2020-01-01", cost }].sort((a, b) => (a.from < b.from ? -1 : 1)) }));
+                  }} />
+                  {!hasRealData && <div style={{ fontSize: 11, color: T.mut, paddingTop: 6 }}>COGS editing unlocks once your own reports are uploaded.</div>}
+                  {hasRealData && <div style={{ fontSize: 11, color: T.mut, paddingTop: 6 }}>Leave the date blank to apply the cost to all history; set a date to start a new cost period (price increase, new PO batch).</div>}
+                </Panel>
+              </div>
+              <Panel T={T}>
+                <SectionTitle T={T}>30-day trend</SectionTitle>
+                <ComboChart data={series} T={T} height={200} />
+              </Panel>
+            </React.Fragment>
+          );
+        })()}
+
+        {/* ================= EXPENSES ================= */}
+        {tab === "Expenses" && (
+          <React.Fragment>
+            <Panel T={T}>
+              <SectionTitle T={T}>Off-Amazon operating expenses</SectionTitle>
+              {expenses.length === 0 && <div style={{ fontSize: 13, color: T.mut }}>No expenses yet. Add your VA, software, prep center, photography…</div>}
+              {expenses.map((e) => (
+                <div key={e.id} className="flex ic g3 wrap" style={{ padding: "7px 0", borderBottom: `1px solid ${T.line}`, fontSize: 13 }}>
+                  <div style={{ flex: 1, minWidth: 140, fontWeight: 600 }}>{e.name}</div>
+                  <div style={{ width: 90, color: T.mut }}>{e.freq}</div>
+                  <div style={{ width: 110, color: T.mut }}>{e.scope}</div>
+                  <div style={{ width: 80, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>{fmt(e.amount)}{e.freq === "monthly" ? "/mo" : ""}</div>
+                  <button onClick={() => setExpenses(expenses.filter((x) => x.id !== e.id))}
+                    style={{ color: T.red, background: "transparent", border: "none", cursor: "pointer", fontSize: 12 }}>Remove</button>
+                </div>
+              ))}
+              <div style={{ paddingTop: 10, fontSize: 13, color: T.mut }}>
+                Monthly recurring total: <b style={{ color: T.ink }}>{fmt(expenses.filter((e) => e.freq === "monthly").reduce((s, e) => s + e.amount, 0))}/mo</b> — allocated into every period's P&L automatically.
+              </div>
+            </Panel>
+            <ExpenseForm T={T} products={products} onAdd={(e) => setExpenses([...expenses, { ...e, id: Date.now(), date: e.freq === "one-time" ? dstr(today) : null }])} />
+          </React.Fragment>
+        )}
+
+        {/* ================= PPC ================= */}
+        {tab === "PPC" && (
+          <Panel T={T}>
+            <SectionTitle T={T}>Advertising — last 30 days of data</SectionTitle>
+            {hasRealData && ads.length === 0 && (
+              <div style={{ fontSize: 13, color: T.amber, paddingBottom: 10 }}>
+                No PPC report uploaded — ad spend reads $0 and profit is overstated. Upload your Sponsored Products report in Imports.
+              </div>
+            )}
+            {ppcRows.map((r) => (
+              <div key={r.p.sku} className="flex ic g3 wrap" style={{ padding: "8px 2px", borderBottom: `1px solid ${T.line}`, fontSize: 13 }}>
+                <div style={{ flex: 1, minWidth: 160 }}>
+                  <div style={{ fontWeight: 600 }}>{r.p.name}</div>
+                  <div style={{ fontSize: 11, color: T.mut }}>{r.p.sku}</div>
+                </div>
+                <div style={{ width: 90, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>{fmt(r.spend)}</div>
+                <div style={{ width: 70, textAlign: "right", color: r.over ? T.red : T.green, fontWeight: 700 }}>{pct(r.acos)}</div>
+                <div style={{ width: 110, textAlign: "right", color: T.mut }}>BE {pct(r.beAcos)}</div>
+                <div style={{ width: 90, textAlign: "right" }}>
+                  <Pill T={T} color={r.over ? T.red : T.green}>{r.over ? "Losing" : "Profitable"}</Pill>
+                </div>
+              </div>
+            ))}
+          </Panel>
+        )}
+
+        {/* ================= INVENTORY ================= */}
+        {tab === "Inventory" && (
+          <Panel T={T}>
+            <SectionTitle T={T}>Inventory planner — lead time 45d, safety stock 14d</SectionTitle>
+            {hasRealData && Object.keys(invMap).length === 0 && (
+              <div style={{ fontSize: 13, color: T.amber, paddingBottom: 10 }}>
+                No inventory report uploaded — upload Manage FBA Inventory in Imports to get stock levels and reorder alerts.
+              </div>
+            )}
+            {[...inv].sort((a, b) => ((a.daysLeft == null ? 9999 : a.daysLeft) - (b.daysLeft == null ? 9999 : b.daysLeft))).map((r) => {
+              const color = r.status === "OK" ? T.green : r.status === "Reorder soon" ? T.amber : r.status === "No inventory data" ? T.mut : T.red;
+              return (
+                <div key={r.p.sku} className="flex ic g3 wrap" style={{ padding: "8px 2px", borderBottom: `1px solid ${T.line}`, fontSize: 13 }}>
+                  <div style={{ fontSize: 18 }}>{r.p.emoji}</div>
+                  <div style={{ flex: 1, minWidth: 150 }}>
+                    <div style={{ fontWeight: 600 }}>{r.p.name}</div>
+                    <div style={{ fontSize: 11, color: T.mut }}>{r.p.sku}</div>
+                  </div>
+                  <div style={{ width: 70, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>{r.p.stock == null ? "—" : r.p.stock + " u"}</div>
+                  <div style={{ width: 80, textAlign: "right", color: T.mut }}>{r.vel.toFixed(1)}/day</div>
+                  <div style={{ width: 90, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>{r.daysLeft == null || r.daysLeft > 900 ? "—" : Math.round(r.daysLeft) + " days"}</div>
+                  <div style={{ width: 110, textAlign: "right", color: T.mut }}>{r.reorderQty > 0 ? `reorder ${r.reorderQty} u` : "—"}</div>
+                  <div style={{ width: 130, textAlign: "right" }}><Pill T={T} color={color}>{r.status}</Pill></div>
+                </div>
+              );
+            })}
+          </Panel>
+        )}
+
+        {/* ================= REFUNDS ================= */}
+        {tab === "Refunds" && (
+          <React.Fragment>
+            <Panel T={T}>
+              <SectionTitle T={T}>Recent refunds</SectionTitle>
+              {data.refundEvents.length === 0 && <div style={{ fontSize: 13, color: T.mut }}>No refunds in the uploaded data.</div>}
+              {data.refundEvents.map((r, i) => (
+                <div key={i} className="flex ic g3 wrap" style={{ padding: "7px 2px", borderBottom: `1px solid ${T.line}`, fontSize: 13 }}>
+                  <div style={{ width: 60, color: T.mut }}>{niceDate(r.date)}</div>
+                  <div style={{ flex: 1, minWidth: 100, fontWeight: 600 }}>{r.sku}</div>
+                  <div style={{ width: 200, color: T.mut }}>{r.reason}</div>
+                  <div style={{ width: 50, textAlign: "right", color: T.mut }}>{r.units} u</div>
+                  <div style={{ width: 80, textAlign: "right" }}><Money v={-Math.abs(r.amount)} T={T} /></div>
+                </div>
+              ))}
+            </Panel>
+            <Panel T={T}>
+              <SectionTitle T={T}>{hasRealData ? "Reimbursements found in transaction report" : "Money potentially owed by Amazon"}</SectionTitle>
+              {data.reimbursements.length === 0 && <div style={{ fontSize: 13, color: T.mut }}>No reimbursement adjustments found in the uploaded data.</div>}
+              {data.reimbursements.map((r, i) => (
+                <div key={i} className="flex ic g3 wrap" style={{ padding: "7px 2px", borderBottom: `1px solid ${T.line}`, fontSize: 13 }}>
+                  <div style={{ flex: 1, minWidth: 120, fontWeight: 600 }}>{r.sku}</div>
+                  <div style={{ width: 260, color: T.mut, overflowWrap: "anywhere" }}>{r.type}</div>
+                  <div style={{ width: 70, textAlign: "right", color: T.mut }}>{r.age}</div>
+                  <div style={{ width: 90, textAlign: "right" }}><Money v={r.est} T={T} bold /></div>
+                </div>
+              ))}
+              {data.reimbursements.length > 0 && (
+                <div style={{ paddingTop: 10, fontSize: 13 }}>
+                  <span style={{ color: T.mut }}>Total: </span>
+                  <Money v={data.reimbursements.reduce((s, r) => s + r.est, 0)} T={T} bold size={16} />
+                </div>
+              )}
+            </Panel>
+          </React.Fragment>
+        )}
+
+        {/* ================= ALERTS ================= */}
+        {tab === "Alerts" && (
+          <Panel T={T}>
+            <SectionTitle T={T}>Alerts ({alerts.length})</SectionTitle>
+            {alerts.length === 0 && <div style={{ color: T.mut, fontSize: 13 }}>All clear. No alerts triggered.</div>}
+            {alerts.map((a, i) => (
+              <div key={i} className="flex is g3" style={{ padding: "8px 2px", borderBottom: `1px solid ${T.line}` }}>
+                <div style={{ marginTop: 5, width: 8, height: 8, borderRadius: 999, background: a.sev === "high" ? T.red : T.amber, flexShrink: 0 }} />
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 700 }}>{a.type}</div>
+                  <div style={{ fontSize: 12, color: T.mut }}>{a.detail}</div>
+                </div>
+              </div>
+            ))}
+          </Panel>
+        )}
+
+        <div style={{ color: T.mut, fontSize: 11, textAlign: "center", paddingBottom: 20 }}>
+          LedgerPilot · no API required — data comes from your uploaded Seller Central reports plus manually entered COGS and expenses · all processing stays in your browser
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------- COGS editor ---------- */
+function CogsEditor({ T, onAdd, disabled }) {
+  const [val, setVal] = useState("");
+  const [from, setFrom] = useState("");
+  return (
+    <div className="flex g2 ic wrap" style={{ paddingTop: 10, opacity: disabled ? 0.5 : 1 }}>
+      <input value={val} onChange={(e) => setVal(e.target.value)} placeholder="Cost/unit" disabled={disabled}
+        style={{ width: 90, background: T.panel2, border: `1px solid ${T.line}`, borderRadius: 6, color: T.ink, fontSize: 13, padding: "5px 8px" }} />
+      <input value={from} onChange={(e) => setFrom(e.target.value)} placeholder="From YYYY-MM-DD (optional)" disabled={disabled}
+        style={{ width: 190, background: T.panel2, border: `1px solid ${T.line}`, borderRadius: 6, color: T.ink, fontSize: 13, padding: "5px 8px" }} />
+      <button disabled={disabled}
+        onClick={() => {
+          const n = parseFloat(val);
+          const f = /^\d{4}-\d{2}-\d{2}$/.test(from) ? from : null;
+          if (!isNaN(n) && n > 0) { onAdd(+n.toFixed(2), f); setVal(""); setFrom(""); }
+        }}
+        style={{ background: T.green, color: "#0D1321", border: "none", borderRadius: 6, fontSize: 12, fontWeight: 700, padding: "6px 12px", cursor: disabled ? "default" : "pointer" }}>
+        Add cost period
+      </button>
+    </div>
+  );
+}
+
+/* ---------- expense form ---------- */
+function ExpenseForm({ T, products, onAdd }) {
+  const [name, setName] = useState("");
+  const [amount, setAmount] = useState("");
+  const [freq, setFreq] = useState("monthly");
+  const [scope, setScope] = useState("Account");
+  const inputStyle = { background: T.panel2, border: `1px solid ${T.line}`, borderRadius: 6, color: T.ink, fontSize: 13, padding: "6px 9px" };
+  return (
+    <Panel T={T}>
+      <SectionTitle T={T}>Add expense</SectionTitle>
+      <div className="flex wrap g2 ic">
+        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Name (e.g. Bookkeeper)" style={{ ...inputStyle, flex: 1, minWidth: 160 }} />
+        <input value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="Amount" style={{ ...inputStyle, width: 100 }} />
+        <select value={freq} onChange={(e) => setFreq(e.target.value)} style={inputStyle}>
+          <option value="monthly">Monthly</option>
+          <option value="one-time">One-time (today)</option>
+        </select>
+        <select value={scope} onChange={(e) => setScope(e.target.value)} style={inputStyle}>
+          <option value="Account">Whole account</option>
+          {products.map((p) => <option key={p.sku} value={p.sku}>{p.sku}</option>)}
+        </select>
+        <button onClick={() => {
+          const n = parseFloat(amount);
+          if (name.trim() && !isNaN(n) && n > 0) { onAdd({ name: name.trim(), amount: n, freq, scope }); setName(""); setAmount(""); }
+        }}
+          style={{ background: T.green, color: "#0D1321", border: "none", borderRadius: 6, fontSize: 13, fontWeight: 700, padding: "7px 14px", cursor: "pointer" }}>
+          Add expense
+        </button>
+      </div>
+    </Panel>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
